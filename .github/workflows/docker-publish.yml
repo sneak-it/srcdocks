@@ -56,7 +56,7 @@ jobs:
             type=raw,value=${{ matrix.image }}-develop,enable=${{ github.event_name == 'push' }}
 
       - name: Build and push ${{ matrix.image }} image
-        uses: docker/build-push-action@v7.3.0
+        uses: docker/build-push-action@v7.4.0
         with:
           # Both Dockerfiles COPY from ./srcds and ./watchdog, so the context must be the repo root.
           context: .
