@@ -26,8 +26,13 @@ jobs:
         continue-on-error: true
         run: shellcheck ./*.sh srcds/*.sh
 
-      - name: oxlint
-        run: npx --yes oxlint@1.80.0 watchdog/
+      - name: Install dependencies
+        working-directory: watchdog
+        run: npm ci
+
+      - name: Oxlint
+        working-directory: watchdog
+        run: npm run lint
 
   tests:
     name: Tests
