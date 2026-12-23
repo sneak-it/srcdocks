@@ -33,7 +33,6 @@ services:
       - repo:/repo:ro
       - ./csgo/custom:/custom
       - ./layers/sourcemod-plugins:/layers/plugins
-      - ./csgo/maps:/overlays/maps
 
   cs2:
     image: ghcr.io/sneak-it/srcdocks:server-develop
@@ -54,7 +53,6 @@ services:
     volumes:
       - repo:/repo:ro
       - ./cs2/custom:/custom
-      - ./cs2/maps:/overlays/maps
 
 volumes:
   repo:
