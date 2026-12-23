@@ -23,7 +23,7 @@ runServer() {
 	/bin/bash srcds_run $SRCDS_ARGS -strictportbind -port ${PORT-27015} -ip ${IP-0.0.0.0} $AUTOP_FLAG -norestart -nobreakpad
 }
 
-cd /srcds/srv
+cd /srcds/srv || exit 1
 
 if [[ $SRCDS_RUN == "1" || $APP_NAME == "cs2cl" ]]
 then
