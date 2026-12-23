@@ -34,7 +34,7 @@ RUN apt-get update \
 # Only the node binary; npm is never pulled into the final image
 COPY --from=build /usr/local/bin/node /usr/local/bin/node
 
-RUN useradd -lm -u $UID srcds
+RUN useradd -lm -u $UID srcds && mkdir /repo && chown srcds:srcds /repo
 
 COPY --from=build --chown=srcds /steamcmd /steamcmd
 

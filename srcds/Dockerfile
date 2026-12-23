@@ -18,8 +18,6 @@ ENV PORT=27015
 ENV STOCK_SM_PLUGINS=""
 ENV OVERLAY_MODE=replace
 
-VOLUME [ "/repo" ]
-
 ARG UID=1000
 ARG apt_install_packages
 ARG run_before_apt
@@ -44,7 +42,9 @@ WORKDIR /srcds
 COPY ./srcds/*.sh ./
 COPY --from=entrypoint main ./
 
-RUN useradd -lm -u $UID srcds && mkdir srv && chown srcds srv && chmod +rx *.sh
+RUN useradd -lm -u $UID srcds && mkdir srv /repo && chown srcds srv && chown srcds:srcds /repo && chmod +rx *.sh
+
+VOLUME [ "/repo" ]
 
 USER srcds
 
