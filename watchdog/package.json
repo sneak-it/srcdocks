@@ -5,7 +5,7 @@
   "main": "main.js",
   "scripts": {
     "lint": "oxlint --config ../.oxlintrc.json .",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "for m in addonFilename.js cleanupScripts.js httpGet.js; do node $m || exit 1; done && for t in ../tests/*.test.py; do python3 $t || exit 1; done"
   },
   "author": "",
   "license": "MIT",
