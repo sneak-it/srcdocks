@@ -166,6 +166,37 @@ assert 'not found' in res.stdout, res.stdout
 assert f.served() == before, 'links were cleared before the pin was checked'
 f.clean()
 
+# The linker creates an empty cfg/server.cfg, which a custom server.cfg must still replace
+f = Fixture()
+f.version('v_13881')
+(f.root / 'custom' / 'cfg').mkdir()
+(f.root / 'custom' / 'cfg' / 'server.cfg').write_text('hostname test')
+res = f.boot()
+print(f'custom server.cfg replaces the empty one: exit={res.returncode}')
+assert res.returncode == 0, res.stderr
+assert (f.root / 'srv' / 'csgo' / 'cfg' / 'server.cfg').read_text() == 'hostname test'
+f.clean()
+
+
+def known_bug(label, ok, bug):
+    """Reports a defect the linker still has without failing; drop the call once it is fixed."""
+    print(f'{label}: ' + ('passes now, drop its known_bug marker' if ok else f'known bug, {bug}'))
+
+
+# A layer or custom file of the same name must not replace a real file kept in an overlay
+for mode in ('merge', 'replace'):
+    for source in ('layers/extra', 'custom'):
+        f = Fixture()
+        f.version('v_13881')
+        (f.maps / 'gg_custom.bsp').write_text('MINE')
+        (f.root / source / 'maps').mkdir(parents=True)
+        (f.root / source / 'maps' / 'gg_custom.bsp').write_text('OTHER')
+        f.boot(mode=mode)
+        mine = f.maps / 'gg_custom.bsp'
+        known_bug(f'{mode}: {source} file keeps the real overlay file',
+                  not mine.is_symlink() and mine.read_text() == 'MINE', 'replaced by a link')
+        f.clean()
+
 # An unwritable overlay must be skipped loudly rather than silently serving no stock maps.
 # root ignores the permission bits, so this only means anything as a normal user (i.e. in CI).
 if os.geteuid() == 0:
