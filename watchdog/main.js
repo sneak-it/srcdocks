@@ -39,6 +39,22 @@ function getInstalledVersion(path) {
 	return 0;
 }
 
+// latest/ counts as installed only once published, so an unpublished one is downloaded and published again
+function getPublishedVersion(name) {
+	const version = getInstalledVersion(AppManager.getSteamInfPath(name));
+
+	return version && fs.existsSync(`${repoDir}/${name}/v_${version}`) ? version : 0;
+}
+
+// A server cannot start without at least one file of each group
+const requiredFiles = (name) => name === "cs2cl"
+	? [["game/bin/linuxsteamrt64/cs2"], ["steamclient.so"]]
+	: [["srcds_linux", "srcds_linux64"]];
+
+const missingFiles = (name, dir) => requiredFiles(name)
+	.filter(group => !group.some(file => fs.existsSync(`${dir}/${file}`)))
+	.map(group => group.join(" or "));
+
 class AppManager {
 	/**
 	 *Creates an instance of AppManager.
@@ -62,7 +78,7 @@ class AppManager {
 	}
 
 	checkInstalledVersion() {
-		this.latestVersion = getInstalledVersion(this.getSteamInfPath());
+		this.latestVersion = getPublishedVersion(this.app.name);
 	}
 
 	async updateCheck() {
@@ -145,7 +161,7 @@ const downloadManager = new (class {
 		if(this.tasks.some(x => /*x.version == version ||*/ x.manager === manager))
 			return false;
 
-		const installedVersion = getInstalledVersion(manager.getSteamInfPath());
+		const installedVersion = getPublishedVersion(manager.app.name);
 
 		if(installedVersion >= version) {
 			console.warn("We were supposed to update app %s to version %s but we already have %s installed, ignoring...", manager.app.name, version, installedVersion);
@@ -274,6 +290,22 @@ const downloadManager = new (class {
 			});
 		});
 
+		this.publish(appBaseDir, {downloadId, name});
+	}
+
+	// Servers select the newest v_*/, so a build only gets that name once it is complete
+	publish(appBaseDir, {downloadId, name}) {
+		const version = getInstalledVersion(AppManager.getSteamInfPath(name));
+
+		if(!version)
+			throw new Error(`No PatchVersion in ${AppManager.getSteamInfPath(name)}, not publishing`);
+
+		const target = `${appBaseDir}/v_${version}`;
+
+		// Running servers link into it, so it is never emptied or replaced
+		if(fs.existsSync(target))
+			return console.log("%s version %s is already published", name, version);
+
 		let oldVersion;
 
 		try {
@@ -287,47 +319,50 @@ const downloadManager = new (class {
 			console.log("No previous version of %s found, skipping difflist", name);
 		}
 
-		// console.log("Changed files: ", changedFiles);
+		const staging = `${appBaseDir}/.staging-v_${version}`;
 
-		const installedVersion = getInstalledVersion(AppManager.getSteamInfPath(name));
-		const curVersionDir = `${appBaseDir}/v_${installedVersion}`
+		try {
+			fs.rmSync(staging, {recursive: true, force: true});
+			fs.mkdirSync(staging);
+			execSync(`cp -rl "${appBaseDir}"/latest/* "${staging}"`);
 
-		execSync(`mkdir -p "${curVersionDir}"`);
-		execSync(`rm -rf "${curVersionDir}"/* || true`);
-		execSync(`cp -rl "${appBaseDir}"/latest/* "${curVersionDir}"`);
+			const tasks = cleanupScripts[downloadId];
 
-		lastGameUpdate = Date.now();
-
-		const tasks = cleanupScripts[downloadId];
-
-		if(tasks) {
-			console.log("Running cleanup script...");
-			for(const task of tasks) {
-				if(typeof task === "function") {
-					task(curVersionDir);
-				} else {
-					execSync(`${task} || true`, {cwd: curVersionDir});
+			if(tasks) {
+				console.log("Running cleanup script...");
+				for(const task of tasks) {
+					if(typeof task === "function") {
+						task(staging);
+					} else {
+						execSync(`${task} || true`, {cwd: staging});
+					}
 				}
+				console.log("Cleanup done!");
 			}
-			console.log("Cleanup done!");
+
+			const missing = missingFiles(name, staging);
+
+			if(missing.length)
+				throw new Error(`${name} version ${version} has no ${missing.join(", ")}, not publishing`);
+
+			// If there was a previous version build a difflist
+			if(oldVersion) {
+				execSync(
+					`rsync --dry-run --del --recursive --out-format=\\>\\>\\>\\ %n "${staging}"/ "${oldVersion}" | ` +
+					`grep -i '\\(>>>\\|deleting\\) .*[^/]' | ` +
+					`sed 's#^\\(>>>\\|deleting\\) ##' > ` +
+					`"${staging}/DIFF.txt"`
+				);
+			}
+
+			fs.renameSync(staging, target);
+		} catch(ex) {
+			fs.rmSync(staging, {recursive: true, force: true});
+			throw ex;
 		}
 
-		// If there was a previous version build a difflist
-		if(oldVersion) {
-			// console.log("Executed:",
-			// 	`rsync --dry-run --del --recursive -not -name 'DIFF.txt' --out-format=\\>\\>\\>\\ %n ${curVersionDir}/ ${appBaseDir}/${oldVersion} | ` +
-			// 	`grep -i '\\(>>>\\|deleting\\) .*[^/]' | ` +
-			// 	`sed 's#^\\(>>>\\|deleting\\) ##' > ` +
-			// 	`${curVersionDir}/DIFF.txt`
-			// );
-
-			execSync(
-				`rsync --dry-run --del --recursive --out-format=\\>\\>\\>\\ %n "${curVersionDir}"/ "${oldVersion}" | ` +
-				`grep -i '\\(>>>\\|deleting\\) .*[^/]' | ` +
-				`sed 's#^\\(>>>\\|deleting\\) ##' > ` +
-				`"${curVersionDir}/DIFF.txt"`
-			);
-		}
+		console.log("Published %s version %s", name, version);
+		lastGameUpdate = Date.now();
 
 		// Only keep the latest N versions stored
 		execSync(`rm -r $(ls -td "${appBaseDir}"/v_*/ | tail -n+${keepCount + 1}) 2> /dev/null || true`);
@@ -386,6 +421,26 @@ for(const dir of [...apps.map(({app}) => app.name), manageMM && "mm", manageSM &
 		console.error("Cannot write to %s/%s (%s), it must be writable by UID %d", repoDir, dir, ex.code, process.getuid());
 		process.exit(1);
 	}
+}
+
+for(const {app, latestVersion} of apps) {
+	const appDir = `${repoDir}/${app.name}`;
+
+	// Left behind when the watchdog died mid-publication
+	for(const staging of fs.readdirSync(appDir).filter(name => name.startsWith(".staging-"))) {
+		console.log("Removing unfinished publication %s/%s", appDir, staging);
+		fs.rmSync(`${appDir}/${staging}`, {recursive: true, force: true});
+	}
+
+	const installed = getInstalledVersion(AppManager.getSteamInfPath(app.name));
+
+	if(installed && !latestVersion)
+		console.log("%s version %s was never published, downloading it again to publish it", app.name, installed);
+
+	const missing = latestVersion ? missingFiles(app.name, `${appDir}/v_${latestVersion}`) : [];
+
+	if(missing.length)
+		console.warn("%s/v_%s has no %s, delete it to have it published again", appDir, latestVersion, missing.join(", "));
 }
 
 setInterval(checkAppUpdates, checkInterval);

@@ -22,8 +22,8 @@ WATCHDOG = Path(__file__).parents[1] / 'watchdog'
 
 assert shutil.which('rsync'), 'the watchdog needs rsync for DIFF.txt, as installed in its image'
 
-# Writes a CS:GO-shaped build into +force_install_dir. steam.inf is replaced rather than written
-# through, as real SteamCMD does, because older builds share its inode.
+# Writes a CS2 (730) or CS:GO-shaped build into +force_install_dir. steam.inf is replaced rather than
+# written through, as real SteamCMD does, because older builds share its inode.
 FAKE_STEAMCMD = r'''#!/bin/bash
 while [[ $# -gt 0 ]]; do
 	case $1 in +force_install_dir) dir=$2; shift;; +app_update) app=$2; shift;; esac
@@ -36,12 +36,17 @@ if [[ $FAKE_STALL ]]; then
 fi
 # Real SteamCMD reports success when it cannot create the install dir and installs elsewhere
 [[ $FAKE_ELSEWHERE ]] && dir=$HOME/Steam/steamapps/common/app
-mkdir -p "$dir/csgo/maps" "$dir/bin"
-printf 'appID=730\nPatchVersion=%s\n' "$FAKE_PATCH" > "$dir/csgo/steam.inf.new"
-mv "$dir/csgo/steam.inf.new" "$dir/csgo/steam.inf"
-touch "$dir/csgo/maps/de_dust2.bsp"
-[[ $FAKE_NO_BINARY ]] || touch "$dir/srcds_linux"
-seq 1 "${FAKE_FILES:-0}" | sed "s#^#$dir/csgo/f#" | xargs -r touch
+if [[ $app == 730 ]]; then
+	mod=$dir/game/csgo bin=$dir/game/bin/linuxsteamrt64/cs2
+else
+	mod=$dir/csgo bin=$dir/${FAKE_BINARY:-srcds_linux}
+fi
+mkdir -p "$mod/maps" "$dir/bin" "$(dirname "$bin")"
+printf 'appID=730\nPatchVersion=%s\n' "$FAKE_PATCH" > "$mod/steam.inf.new"
+mv "$mod/steam.inf.new" "$mod/steam.inf"
+touch "$mod/maps/de_dust2.bsp"
+[[ $FAKE_NO_BINARY ]] || touch "$bin"
+seq 1 "${FAKE_FILES:-0}" | sed "s#^#$mod/f#" | xargs -r touch
 echo "Success! App '$app' fully installed."
 exit "${FAKE_EXIT:-0}"
 '''
@@ -125,6 +130,10 @@ def complete(path, files=0):
     inf = path / 'csgo' / 'steam.inf'
     return ((path / 'srcds_linux').exists() and inf.exists() and 'appID=4465480' in inf.read_text()
             and file_count(path) >= files + 3)
+
+
+def leftovers(app_dir):
+    return [p.name for p in app_dir.iterdir() if p.name.startswith('.')] if app_dir.exists() else []
 
 
 def live_pids(cmdline):
@@ -263,6 +272,7 @@ def happy_path(r):
     wd.settle()
     wd.stop()
     check('download publishes a complete v_100', complete(r.csgo / 'v_100'))
+    check('publication leaves no staging dir', leftovers(r.csgo) == [])
 
     build(r.csgo / 'v_99', 99)
     wd = r.start(FEED_740='{"response":{"required_version":101}}', FAKE_PATCH='101', KEEPCOUNT='2')
@@ -288,8 +298,7 @@ def empty_patch_version(r):
     wd = r.start(FEED_740=FEED_100, FAKE_PATCH='')
     wd.after_steamcmd()
     wd.stop()
-    check('a build without PatchVersion publishes nothing', r.versions() == [],
-          known_bug=f'published {r.versions()}')
+    check('a build without PatchVersion publishes nothing', r.versions() == [])
 
 
 def missing_binary(r):
@@ -298,28 +307,70 @@ def missing_binary(r):
     wd = r.start(FEED_740=FEED_100, FAKE_PATCH='100', FAKE_NO_BINARY='1', KEEPCOUNT='2')
     wd.after_steamcmd()
     wd.stop()
-    check('a build without srcds_linux is not published and prunes nothing', r.versions() == ['v_98', 'v_99'],
-          known_bug=f'left {r.versions()}')
+    check('a build without srcds_linux is not published and prunes nothing', r.versions() == ['v_98', 'v_99'])
+    check('a rejected build leaves no staging dir', leftovers(r.csgo) == [])
+    check('a rejected build keeps the watchdog running', wd.proc.returncode == -signal.SIGKILL)
+
+
+def binary_64(r):
+    wd = r.start(FEED_740=FEED_100, FAKE_PATCH='100', FAKE_BINARY='srcds_linux64')
+    wd.after_steamcmd()
+    wd.stop()
+    check('a build with only srcds_linux64 is published', (r.csgo / 'v_100' / 'srcds_linux64').exists())
+
+
+def cs2(r):
+    app = r.repo / 'cs2cl'
+    wd = r.start(APPS='cs2cl:730', FEED_730=FEED_100, FAKE_PATCH='100')
+    wd.after_steamcmd()
+    wd.stop()
+    check('cs2cl publishes with its binary, launcher and Steam client library',
+          all((app / 'v_100' / f).exists() for f in ('game/bin/linuxsteamrt64/cs2', 'srcds_run', 'steamclient.so')))
+
+    shutil.rmtree(app)
+    (r.root / 'steamcmd' / 'linux64' / 'steamclient.so').unlink()
+    wd = r.start(APPS='cs2cl:730', FEED_730=FEED_100, FAKE_PATCH='100')
+    wd.after_steamcmd()
+    wd.stop()
+    check('cs2cl without the Steam client library is not published', r.versions('cs2cl') == [])
 
 
 def installed_elsewhere(r):
     wd = r.start(FEED_740=FEED_100, FAKE_PATCH='100', FAKE_ELSEWHERE='1')
     wd.after_steamcmd()
     wd.stop()
-    check('success outside the install dir publishes nothing', r.versions() == [],
-          known_bug=f'left {r.versions()}')
+    check('success outside the install dir publishes nothing', r.versions() == [])
 
 
 def latest_only(r):
     for label, feed in (('feed at the installed version', FEED_100), ('frozen feed', '{}')):
         shutil.rmtree(r.csgo, ignore_errors=True)
         build(r.csgo / 'latest', 100)
-        r.steamcmd.unlink(missing_ok=True)
-        wd = r.start(FEED_740=feed)
+        wd = r.start(FEED_740=feed, FAKE_PATCH='100')
         wd.wait_for(lambda: complete(r.csgo / 'v_100'), 5)
         wd.stop()
-        check(f'a build only in latest/ is published at startup, {label}', complete(r.csgo / 'v_100'),
-              known_bug='reported up to date with no v_*')
+        check(f'a build only in latest/ is published at startup, {label}', complete(r.csgo / 'v_100'))
+
+
+def published_restart(r):
+    for label, feed in (('feed at the installed version', FEED_100), ('frozen feed', '{}')):
+        shutil.rmtree(r.csgo, ignore_errors=True)
+        build(r.csgo / 'latest', 100)
+        build(r.csgo / 'v_100', 100)
+        wd = r.start(FEED_740=feed, FAKE_PATCH='100')
+        wd.wait_for(lambda: 'Checking csgo' in wd.log())
+        wd.settle()
+        wd.stop()
+        check(f'a published version is not downloaded again at startup, {label}', 'Downloading app' not in wd.log())
+
+
+def incomplete_published(r):
+    build(r.csgo / 'latest', 100)
+    build(r.csgo / 'v_100', 100, binary=False)
+    wd = r.start(FEED_740=FEED_100)
+    wd.wait_for(lambda: 'Checking csgo' in wd.log())
+    wd.stop()
+    check('an incomplete published version is reported at startup', 'delete it to have it published again' in wd.log())
 
 
 def visible_while_copying(r):
@@ -345,8 +396,7 @@ def visible_while_copying(r):
     t.join()
     wd.wait_for(lambda: complete(r.csgo / 'v_100', files), 20)
     wd.stop()
-    check('a version is complete when servers can first select it', seen.get('complete', False),
-          known_bug='a server booting then links a partial build')
+    check('a version is complete when servers can first select it', seen.get('complete', False))
 
 
 def interrupted(r):
@@ -361,13 +411,12 @@ def interrupted(r):
             break
         time.sleep(0.001)
     wd.stop()
-    r.steamcmd.unlink()
-    wd = r.start(FEED_740=FEED_100)
-    wd.wait_for(lambda: complete(r.csgo / 'v_100', files), 5)
+    wd = r.start(FEED_740=FEED_100, FAKE_PATCH='100', FAKE_FILES=str(files))
+    wd.wait_for(lambda: complete(r.csgo / 'v_100', files), 10)
+    wd.settle()
     wd.stop()
-    check('a restart repairs a publication killed midway', complete(r.csgo / 'v_100', files),
-          known_bug='the partial v_100 is reported up to date')
-    check('a restart leaves no staging leftovers', not [p for p in r.csgo.iterdir() if p.name.startswith('.')])
+    check('a restart repairs a publication killed midway', complete(r.csgo / 'v_100', files))
+    check('a restart leaves no staging leftovers', leftovers(r.csgo) == [])
 
 
 def existing_version(r):
@@ -376,8 +425,7 @@ def existing_version(r):
     wd = r.start(FEED_740=FEED_100, FAKE_PATCH='100')
     wd.after_steamcmd()
     wd.stop()
-    check('an existing v_100 is not emptied and recopied', (r.csgo / 'v_100' / 'csgo' / 'kept').exists(),
-          known_bug='running servers lose files mid-copy')
+    check('an existing v_100 is not emptied and recopied', (r.csgo / 'v_100' / 'csgo' / 'kept').exists())
 
 
 # --- SteamCMD process handling
@@ -510,7 +558,9 @@ def configuration(r):
 
 for label, case in (
     ('happy path', happy_path), ('nonzero exit', nonzero_exit), ('empty PatchVersion', empty_patch_version),
-    ('missing binary', missing_binary), ('installed elsewhere', installed_elsewhere), ('latest only', latest_only),
+    ('missing binary', missing_binary), ('64-bit binary', binary_64), ('cs2', cs2),
+    ('installed elsewhere', installed_elsewhere), ('latest only', latest_only),
+    ('published restart', published_restart), ('incomplete published', incomplete_published),
     ('visible while copying', visible_while_copying), ('interrupted', interrupted),
     ('existing version', existing_version), ('stall', stall), ('spawn failure', spawn_failure),
     ('add-ons', addons), ('add-on mirror failure', addon_mirror_failure), ('add-on overlap', addon_overlap),
