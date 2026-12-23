@@ -170,9 +170,43 @@ loadCleanAddons() {
 	fi
 }
 
-# cp will not merge a directory into a symlinked one, so anything whose top-level name collides
-# with an overlay gets dropped unless we descend into it explicitly
-# only the top level is handled, a collision nested deeper still fails
+# A real file holding data may be the operator's, in an overlay or a bind mount, so it is never
+# replaced. Links are, and so are the empty cfg files loadLatestVersion creates.
+keeps() {
+	[[ -f $1 && ! -L $1 && -s $1 ]] || return 1
+	echo "WARNING: keeping '$1', a layer or custom file has the same path"
+}
+
+linkTree() {
+	local src=$1 dst=$2 rel d
+	local -a replace=()
+
+	while IFS= read -r -d '' rel; do
+		d=$dst/$rel
+		if ! keeps "$d" && [[ -f $d || ( -L $d && ! -d $d ) ]]; then
+			replace+=("$d")
+		fi
+	done < <(cd "$src" && find . -type f,l -printf '%P\0')
+
+	if (( ${#replace[@]} )); then
+		printf '%s\0' "${replace[@]}" | xargs -0 rm -f --
+	fi
+
+	# Never overwrites, so kept files survive. It cannot descend into a directory that is a link,
+	# such as a nested overlay, so whatever it missed is linked one by one below.
+	cp -rs --update=none "$src/." "$dst/" 2> /dev/null
+
+	while IFS= read -r -d '' rel; do
+		d=$dst/$rel
+		if [[ ! -e $d && ! -L $d ]]; then
+			mkdir -p "${d%/*}" && ln -s "$src/$rel" "$d"
+		fi
+	done < <(cd "$src" && find . -type f,l -printf '%P\0')
+
+	# A link that cannot be made is reported above and skipped rather than stopping the boot
+	return 0
+}
+
 linkInto() {
 	local src name dest=$SRV/$APP_MAIN_FOLDER
 
@@ -182,8 +216,8 @@ linkInto() {
 
 		if [ -d "$src" ]; then
 			mkdir -p "$dest/$name"
-			cp -rsf "$src/." "$dest/$name/"
-		else
+			linkTree "$src" "$dest/$name"
+		elif ! keeps "$dest/$name"; then
 			cp -sf "$src" "$dest/"
 		fi
 	done

@@ -178,11 +178,6 @@ assert (f.root / 'srv' / 'csgo' / 'cfg' / 'server.cfg').read_text() == 'hostname
 f.clean()
 
 
-def known_bug(label, ok, bug):
-    """Reports a defect the linker still has without failing; drop the call once it is fixed."""
-    print(f'{label}: ' + ('passes now, drop its known_bug marker' if ok else f'known bug, {bug}'))
-
-
 # A layer or custom file of the same name must not replace a real file kept in an overlay
 for mode in ('merge', 'replace'):
     for source in ('layers/extra', 'custom'):
@@ -191,11 +186,61 @@ for mode in ('merge', 'replace'):
         (f.maps / 'gg_custom.bsp').write_text('MINE')
         (f.root / source / 'maps').mkdir(parents=True)
         (f.root / source / 'maps' / 'gg_custom.bsp').write_text('OTHER')
-        f.boot(mode=mode)
+        (f.root / source / 'maps' / 'gg_new.bsp').write_text('NEW')
+        res = f.boot(mode=mode)
         mine = f.maps / 'gg_custom.bsp'
-        known_bug(f'{mode}: {source} file keeps the real overlay file',
-                  not mine.is_symlink() and mine.read_text() == 'MINE', 'replaced by a link')
+        print(f'{mode}: {source} file keeps the real overlay file: exit={res.returncode}')
+        assert res.returncode == 0, res.stderr
+        assert not mine.is_symlink() and mine.read_text() == 'MINE', 'real overlay file was replaced'
+        assert 'keeping' in res.stdout, 'the kept file was not reported'
+        assert (f.maps / 'gg_new.bsp').read_text() == 'NEW', 'the non-colliding file was not linked'
         f.clean()
+
+# A merge-mode cfg overlay is seeded with the empty server.cfg the linker creates, and a custom
+# server.cfg added later must still replace it, on that boot and the next
+f = Fixture()
+f.version('v_13881')
+cfg = f.root / 'overlays' / 'cfg'
+cfg.mkdir()
+res = f.boot(mounts=[cfg])
+assert res.returncode == 0, res.stderr
+assert (cfg / 'server.cfg').exists() and not (cfg / 'server.cfg').is_symlink(), 'fixture: expected a seeded file'
+(f.root / 'custom' / 'cfg').mkdir()
+(f.root / 'custom' / 'cfg' / 'server.cfg').write_text('hostname test')
+for boot in (1, 2):
+    res = f.boot(mounts=[cfg])
+    print(f'custom server.cfg over a seeded cfg overlay, boot {boot}: exit={res.returncode}')
+    assert res.returncode == 0, res.stderr
+    assert (f.root / 'srv' / 'csgo' / 'cfg' / 'server.cfg').read_text() == 'hostname test'
+f.clean()
+
+# Layer files reach into an overlay mounted below a directory the layer also provides
+f = Fixture()
+f.version('v_13881')
+workshop = f.maps / 'workshop'
+workshop.mkdir()
+(f.root / 'layers' / 'extra' / 'maps' / 'workshop').mkdir(parents=True)
+(f.root / 'layers' / 'extra' / 'maps' / 'workshop' / 'ws.bsp').write_text('WS')
+(f.root / 'layers' / 'extra' / 'maps' / 'layer_map.bsp').touch()
+res = f.boot(mode='replace', mounts=[workshop])
+print(f'layer reaches a nested overlay: exit={res.returncode}')
+assert res.returncode == 0, res.stderr
+assert (f.root / 'srv' / 'csgo' / 'maps' / 'workshop' / 'ws.bsp').read_text() == 'WS', 'nested overlay file not linked'
+assert 'layer_map.bsp' in f.served() and 'de_dust2.bsp' in f.served(), f.served()
+f.clean()
+
+# A layer link left in a replace-mode overlay by the last boot is still replaced, and an empty
+# real file is too, since it holds nothing to lose
+f = case('stale link and empty file are replaced', mode='replace', setup=lambda f: (
+    (f.maps / 'gg_link.bsp').symlink_to('/nonexistent/old.bsp'),
+    (f.maps / 'gg_empty.bsp').touch(),
+    (f.root / 'layers' / 'extra' / 'maps').mkdir(parents=True),
+    (f.root / 'layers' / 'extra' / 'maps' / 'gg_link.bsp').write_text('LINK'),
+    (f.root / 'layers' / 'extra' / 'maps' / 'gg_empty.bsp').write_text('EMPTY'),
+))
+assert (f.maps / 'gg_link.bsp').read_text() == 'LINK', 'stale link was not replaced'
+assert (f.maps / 'gg_empty.bsp').read_text() == 'EMPTY', 'empty file was not replaced'
+f.clean()
 
 # An unwritable overlay must be skipped loudly rather than silently serving no stock maps.
 # root ignores the permission bits, so this only means anything as a normal user (i.e. in CI).
