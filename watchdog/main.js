@@ -349,6 +349,20 @@ function logStartup() {
 
 logStartup();
 
+// SteamCMD installs into the container instead when it cannot write here, so stop before that
+for(const dir of [...apps.map(({app}) => app.name), manageMM && "mm", manageSM && "sm"].filter(Boolean)) {
+	const probe = `${repoDir}/${dir}/.write-test`;
+
+	try {
+		fs.mkdirSync(`${repoDir}/${dir}`, {recursive: true});
+		fs.writeFileSync(probe, "");
+		fs.rmSync(probe);
+	} catch(ex) {
+		console.error("Cannot write to %s/%s (%s), it must be writable by UID %d", repoDir, dir, ex.code, process.getuid());
+		process.exit(1);
+	}
+}
+
 setInterval(checkAppUpdates, checkInterval);
 checkAppUpdates();
 
