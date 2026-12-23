@@ -29,13 +29,11 @@ void exitHandler(int /*signum*/) {
 void child() {
 	shouldEnd = 1;
 
-	if(system("/srcds/linkLatest.sh") != 0) {
+	if(system("/srcds/linkLatest.sh") != 0)
 		exit(1);
-	} else {
-		// Exit the child process with the srcds exit code
-		system("/srcds/runServer.sh");
-		//exec("/srcds/runServer.sh");
-	}
+
+	int status = system("/srcds/runServer.sh");
+	exit(WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
 }
 
 int parent() {
@@ -76,6 +74,9 @@ int execServer(void) {
 struct timeval tv;
 
 int main() {
+	// Fully buffered without a TTY, and fork() would then copy pending lines into the child
+	setvbuf(stdout, NULL, _IOLBF, 0);
+
 	// srcds outlives its wrapper shells on SIGTERM, so it has to re-parent here to be waited for
 	prctl(PR_SET_CHILD_SUBREAPER, 1);
 

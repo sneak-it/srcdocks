@@ -102,6 +102,12 @@ loadLatestVersion() {
 
 	if [[ $VERSION_PIN ]]; then
 		serverFiles=$REPO/$APP_NAME/$serverFiles/
+
+		if [ ! -d "$serverFiles" ]; then
+			echo "Pinned version '$serverFiles' not found"
+			exit 1
+		fi
+
 		echo "Using pinned Server files from '$serverFiles'..."
 	else
 		serverFiles=$latestVersion

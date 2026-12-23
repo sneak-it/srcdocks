@@ -98,15 +98,26 @@ class AppManager {
 const apps =
 	(process.env.APPS || "csgo:740")
 		.split(",")
+		.filter(section => section.trim())
 		.map(section => {
 			const [name, downloadId, versionId] = section.split(":");
+			const app = {name, downloadId, versionId: versionId || downloadId};
 
-			return new AppManager({
-				name,
-				downloadId,
-				versionId: versionId || downloadId
-			});
+			if(!name || !/^\d+$/.test(app.downloadId) || !/^\d+$/.test(app.versionId)) {
+				console.error("Invalid APPS entry %j, expected server_folder_name:download_appid[:version_appid]", section);
+				process.exit(1);
+			}
+
+			return new AppManager(app);
 		});
+
+// Two entries with one name would publish into the same folder
+for(const [i, {app}] of apps.entries()) {
+	if(apps.findIndex(other => other.app.name === app.name) !== i) {
+		console.error("APPS lists %s more than once", app.name);
+		process.exit(1);
+	}
+}
 
 let lastGameUpdate = Date.now();
 
@@ -202,6 +213,7 @@ const downloadManager = new (class {
 		said file in place of the symlink
 		*/
 		await new Promise((res, rej) => {
+			// Detached into its own process group, so a stall can kill the binary the wrapper script started
 			const proc = spawn("/steamcmd/steamcmd.sh", [
 				"+@ShutdownOnFailedCommand", "1",
 				"+@NoPromptForPassword", "1",
@@ -211,7 +223,7 @@ const downloadManager = new (class {
 				"+login", ...(process.env.STEAMCMD_LOGIN || "anonymous").split(" "),
 				"+app_update", downloadId, "validate",
 				"+quit"
-			]);
+			], {detached: true});
 
 			let finished = false;
 			let lastLogOutput = Date.now();
@@ -222,7 +234,12 @@ const downloadManager = new (class {
 					return;
 
 				rej(new Error(`SteamCMD produced no output for ${stallCheckInterval / 1000}s, killing it`));
-				proc.kill("SIGKILL");
+
+				try {
+					process.kill(-proc.pid, "SIGKILL");
+				} catch {
+					// The group is already gone
+				}
 			}, stallCheckInterval);
 
 			proc.stdout.setEncoding("utf-8");
@@ -243,12 +260,15 @@ const downloadManager = new (class {
 			});
 
 			// Without this a spawn failure is an unhandled 'error' event, which kills the watchdog
-			proc.on("error", rej);
+			proc.on("error", (err) => {
+				clearInterval(stallCheck);
+				rej(err);
+			});
 
 			proc.on("exit", (code, signal) => {
 				clearInterval(stallCheck);
-				if(!finished)
-					return rej(new Error(`SteamCMD exited (code ${code}, signal ${signal}) without reporting success`));
+				if(!finished || code !== 0)
+					return rej(new Error(`SteamCMD exited (code ${code}, signal ${signal})${finished ? "" : " without reporting success"}`));
 
 				res();
 			});
@@ -349,6 +369,11 @@ function logStartup() {
 
 logStartup();
 
+if(keepCount < 2)
+	console.warn("KEEPCOUNT %d removes the previous version as soon as a new one is published, keep at least 2", keepCount);
+if(checkInterval < 60000)
+	console.warn("CHECK_INTERVAL %ds is likely to hit the update check's rate limit", checkInterval / 1000);
+
 // SteamCMD installs into the container instead when it cannot write here, so stop before that
 for(const dir of [...apps.map(({app}) => app.name), manageMM && "mm", manageSM && "sm"].filter(Boolean)) {
 	const probe = `${repoDir}/${dir}/.write-test`;
@@ -381,10 +406,17 @@ async function checkAddonUpdates(initial) {
 
 	execSync("mkdir -p /repo/sm/ /repo/mm/");
 
-	const [latestMM, latestSM] = await Promise.all([
+	const [metaMM, metaSM] = await Promise.allSettled([
 		manageMM && getText(`${baseUrlMM}/mmsource-latest-linux`),
 		manageSM && getText(`${baseUrlSM}/sourcemod-latest-linux`)
 	]);
+
+	if(metaMM.status === "rejected")
+		console.error("Metamod update check failed:", metaMM.reason);
+	if(metaSM.status === "rejected")
+		console.error("Sourcemod update check failed:", metaSM.reason);
+
+	const latestMM = metaMM.value, latestSM = metaSM.value;
 
 	async function dl(whatShort, base, path) {
 		if(!isAddonTarball(path))
@@ -394,7 +426,8 @@ async function checkAddonUpdates(initial) {
 
 		execSync(`rm -rf /tmp/${whatShort} ${tarball} || true`);
 
-		const res = await fetch(`${base}/${path}`);
+		// Bounded, because the next check waits for this one
+		const res = await fetch(`${base}/${path}`, {signal: AbortSignal.timeout(1000 * 60 * 10)});
 		// Refuse a redirect that downgrades to plaintext
 		if(!res.ok || !res.url.startsWith("https:"))
 			throw new Error(`HTTP ${res.status} from ${res.url} for ${base}/${path}`);
@@ -411,18 +444,20 @@ async function checkAddonUpdates(initial) {
 		await execP(`rm -rf /tmp/${whatShort} ${tarball}`);
 	}
 
+	const downloads = [];
+
 	if(latestMM && latestMM !== addons.latestMM) {
-		dl("mm", baseUrlMM, latestMM).then(() => {
+		downloads.push(dl("mm", baseUrlMM, latestMM).then(() => {
 			addons.latestMM = latestMM;
 			console.log("Updated Metamod to `%s`", latestMM);
 			fs.writeFileSync("/repo/mm/version", latestMM);
 		}).catch((err) => {
 			console.error("Failed to Update / Download Metamod!", err);
-		});
+		}));
 	}
 
 	if(latestSM && latestSM !== addons.latestSM) {
-		dl("sm", baseUrlSM, latestSM).then(() => {
+		downloads.push(dl("sm", baseUrlSM, latestSM).then(() => {
 			addons.latestSM = latestSM;
 			// Scripting folder isnt needed on the server
 			execSync("rm -rf /repo/sm/addons/sourcemod/scripting || true");
@@ -431,13 +466,25 @@ async function checkAddonUpdates(initial) {
 			fs.writeFileSync("/repo/sm/version", latestSM);
 		}).catch((err) => {
 			console.error("Failed to Update / Download Sourcemod!", err);
-		});
+		}));
 	}
+
+	await Promise.all(downloads);
 }
 
-const runAddonUpdates = (initial) => checkAddonUpdates(initial).catch((err) => {
-	console.error("Addon update check failed:", err);
-});
+let addonCheckRunning = false;
+
+// Overlapping checks would download into the same temporary paths
+async function runAddonUpdates(initial) {
+	if(addonCheckRunning)
+		return;
+
+	addonCheckRunning = true;
+	await checkAddonUpdates(initial).catch((err) => {
+		console.error("Addon update check failed:", err);
+	});
+	addonCheckRunning = false;
+}
 
 setInterval(runAddonUpdates, 1000 * 60 * 10);
 runAddonUpdates(true);

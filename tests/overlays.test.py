@@ -156,6 +156,16 @@ f = case('layer reaches an overlaid dir', setup=lambda f: (
 assert 'layer_map.bsp' in f.served(), f.served()
 f.clean()
 
+# A missing VERSION_PIN must stop the boot before the working links are cleared
+f = case('missing pin')
+before = f.served()
+res = f.boot(funcs='VERSION_PIN=v_99999; loadLatestVersion')
+print(f'missing pin refuses to boot: exit={res.returncode}')
+assert res.returncode != 0, 'booted with a pin that does not exist'
+assert 'not found' in res.stdout, res.stdout
+assert f.served() == before, 'links were cleared before the pin was checked'
+f.clean()
+
 # An unwritable overlay must be skipped loudly rather than silently serving no stock maps.
 # root ignores the permission bits, so this only means anything as a normal user (i.e. in CI).
 if os.geteuid() == 0:
