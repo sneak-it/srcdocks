@@ -2,8 +2,7 @@
 //const docker = new Docker({socketPath: '/var/run/docker.sock'});
 
 const fs = require("fs");
-const {spawn, execSync, exec, execFile} = require("child_process");
-const execP = (require("util")).promisify(exec);
+const {spawn, execSync, execFile} = require("child_process");
 const execFileP = (require("util")).promisify(execFile);
 
 const repoDir = "/repo";
@@ -380,6 +379,87 @@ const addons = {
 const baseUrlMM = `https://mms.alliedmods.net/mmsdrop/${process.env.MM_VERSION || "1.12"}`;
 const baseUrlSM = `https://sm.alliedmods.net/smdrop/${process.env.SM_VERSION || "1.12"}`;
 
+// Each add-on version is unpacked into its own directory, and /repo/mm and /repo/sm are symlinks to the
+// active one: servers link through them, so replacing a symlink swaps a complete version in at once
+const addonVersionsDir = `${repoDir}/.addons`;
+const addonPrefix = {mm: "mmsource-", sm: "sourcemod-"};
+const addonRequired = {mm: "addons/metamod", sm: "addons/sourcemod"};
+
+function activateAddon(whatShort, name) {
+	const active = `${repoDir}/${whatShort}`;
+	const swap = `${repoDir}/.${whatShort}.swap`;
+	let previous = null;
+
+	try {
+		previous = fs.readlinkSync(active);
+	} catch(ex) {
+		// EINVAL: a real directory, from before versions were kept apart
+		if(ex.code === "EINVAL" && fs.readdirSync(active).length) {
+			previous = `.addons/${addonPrefix[whatShort]}legacy-${Date.now()}`;
+			// shortcut: servers booting in the instant between these two renames get no add-on, once per repository
+			fs.renameSync(active, `${repoDir}/${previous}`);
+		} else if(ex.code === "EINVAL") {
+			fs.rmdirSync(active);
+		} else if(ex.code !== "ENOENT") {
+			throw ex;
+		}
+	}
+
+	fs.rmSync(swap, {force: true});
+	fs.symlinkSync(`.addons/${name}`, swap);
+	fs.renameSync(swap, active);
+
+	// The previous version stays for a manual rollback
+	for(const dir of fs.readdirSync(addonVersionsDir)) {
+		if(dir.startsWith(addonPrefix[whatShort]) && !dir.endsWith(".staging") && dir !== name && `.addons/${dir}` !== previous)
+			fs.rmSync(`${addonVersionsDir}/${dir}`, {recursive: true, force: true});
+	}
+}
+
+async function installAddon(whatShort, base, path) {
+	if(!isAddonTarball(path) || !path.startsWith(addonPrefix[whatShort]))
+		throw new Error(`Refusing suspicious addon filename: ${JSON.stringify(path)}`);
+
+	const name = path.slice(0, -".tar.gz".length);
+	const target = `${addonVersionsDir}/${name}`;
+	const staging = `${target}.staging`;
+
+	// Only complete versions get this name, so one kept from before is reused
+	if(!fs.existsSync(target)) {
+		fs.rmSync(staging, {recursive: true, force: true});
+		fs.mkdirSync(staging, {recursive: true});
+
+		try {
+			// Bounded, because the next check waits for this one
+			const res = await fetch(`${base}/${path}`, {signal: AbortSignal.timeout(1000 * 60 * 10)});
+			// Refuse a redirect that downgrades to plaintext
+			if(!res.ok || !res.url.startsWith("https:"))
+				throw new Error(`HTTP ${res.status} from ${res.url} for ${base}/${path}`);
+
+			await fs.promises.writeFile(`${staging}/${path}`, res.body);
+			await execFileP("tar", ["xzf", `${staging}/${path}`, "--no-same-owner", "-C", staging]);
+			fs.rmSync(`${staging}/${path}`);
+
+			if(!fs.existsSync(`${staging}/${addonRequired[whatShort]}`))
+				throw new Error(`${path} has no ${addonRequired[whatShort]}, not installing it`);
+
+			// Scripting folder isnt needed on the server
+			fs.rmSync(`${staging}/addons/sourcemod/scripting`, {recursive: true, force: true});
+
+			// World-readable so server containers on any UID can read; only the watchdog writes.
+			await execFileP("chmod", ["-R", "a+rX,u+w,go-w", staging]);
+
+			fs.writeFileSync(`${staging}/version`, path);
+			fs.renameSync(staging, target);
+		} catch(ex) {
+			fs.rmSync(staging, {recursive: true, force: true});
+			throw ex;
+		}
+	}
+
+	activateAddon(whatShort, name);
+}
+
 function checkAppUpdates() {
 	for(let app of apps)
 		app.updateCheck();
@@ -410,7 +490,7 @@ if(checkInterval < 60000)
 	console.warn("CHECK_INTERVAL %ds is likely to hit the update check's rate limit", checkInterval / 1000);
 
 // SteamCMD installs into the container instead when it cannot write here, so stop before that
-for(const dir of [...apps.map(({app}) => app.name), manageMM && "mm", manageSM && "sm"].filter(Boolean)) {
+for(const dir of apps.map(({app}) => app.name)) {
 	const probe = `${repoDir}/${dir}/.write-test`;
 
 	try {
@@ -443,6 +523,14 @@ for(const {app, latestVersion} of apps) {
 		console.warn("%s/v_%s has no %s, delete it to have it published again", appDir, latestVersion, missing.join(", "));
 }
 
+// Left behind when the watchdog died mid-installation
+for(const dir of fs.existsSync(addonVersionsDir) ? fs.readdirSync(addonVersionsDir) : [])
+	if(dir.endsWith(".staging"))
+		fs.rmSync(`${addonVersionsDir}/${dir}`, {recursive: true, force: true});
+
+for(const whatShort of ["mm", "sm"])
+	fs.rmSync(`${repoDir}/.${whatShort}.swap`, {force: true});
+
 setInterval(checkAppUpdates, checkInterval);
 checkAppUpdates();
 
@@ -459,8 +547,6 @@ async function checkAddonUpdates(initial) {
 			return;
 	}
 
-	execSync("mkdir -p /repo/sm/ /repo/mm/");
-
 	const [metaMM, metaSM] = await Promise.allSettled([
 		manageMM && getText(`${baseUrlMM}/mmsource-latest-linux`),
 		manageSM && getText(`${baseUrlSM}/sourcemod-latest-linux`)
@@ -472,53 +558,21 @@ async function checkAddonUpdates(initial) {
 		console.error("Sourcemod update check failed:", metaSM.reason);
 
 	const latestMM = metaMM.value, latestSM = metaSM.value;
-
-	async function dl(whatShort, base, path) {
-		if(!isAddonTarball(path))
-			throw new Error(`Refusing suspicious addon filename: ${JSON.stringify(path)}`);
-
-		const tarball = `/tmp/${whatShort}.tar.gz`;
-
-		execSync(`rm -rf /tmp/${whatShort} ${tarball} || true`);
-
-		// Bounded, because the next check waits for this one
-		const res = await fetch(`${base}/${path}`, {signal: AbortSignal.timeout(1000 * 60 * 10)});
-		// Refuse a redirect that downgrades to plaintext
-		if(!res.ok || !res.url.startsWith("https:"))
-			throw new Error(`HTTP ${res.status} from ${res.url} for ${base}/${path}`);
-
-		await fs.promises.writeFile(tarball, res.body);
-		await execFileP("tar", ["xzf", tarball, "--no-same-owner", "-C", "/tmp",
-			`--one-top-level=${whatShort}`]);
-
-		// World-readable so server containers on any UID can read; only the watchdog writes.
-		await execFileP("chmod", ["-R", "a+rX,u+w,go-w", `/tmp/${whatShort}/`]);
-
-		await execP(`rm -rf /repo/${whatShort}/* || true`);
-		await execP(`mv /tmp/${whatShort}/* /repo/${whatShort}/`);
-		await execP(`rm -rf /tmp/${whatShort} ${tarball}`);
-	}
-
 	const downloads = [];
 
 	if(latestMM && latestMM !== addons.latestMM) {
-		downloads.push(dl("mm", baseUrlMM, latestMM).then(() => {
+		downloads.push(installAddon("mm", baseUrlMM, latestMM).then(() => {
 			addons.latestMM = latestMM;
 			console.log("Updated Metamod to `%s`", latestMM);
-			fs.writeFileSync("/repo/mm/version", latestMM);
 		}).catch((err) => {
 			console.error("Failed to Update / Download Metamod!", err);
 		}));
 	}
 
 	if(latestSM && latestSM !== addons.latestSM) {
-		downloads.push(dl("sm", baseUrlSM, latestSM).then(() => {
+		downloads.push(installAddon("sm", baseUrlSM, latestSM).then(() => {
 			addons.latestSM = latestSM;
-			// Scripting folder isnt needed on the server
-			execSync("rm -rf /repo/sm/addons/sourcemod/scripting || true");
-
 			console.log("Updated Sourcemod to `%s`", latestSM);
-			fs.writeFileSync("/repo/sm/version", latestSM);
 		}).catch((err) => {
 			console.error("Failed to Update / Download Sourcemod!", err);
 		}));

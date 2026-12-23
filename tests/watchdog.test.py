@@ -2,8 +2,7 @@
 """Runs the real watchdog against a fake SteamCMD, Steam feed and add-on mirror.
 
 main.js hardcodes /repo, /steamcmd and /tmp, so each run gets a copy rewritten onto a temp dir,
-as shutdown.test.py does for main.cpp. A case marked known_bug reports a defect the code still has
-without failing the run; drop the marker once the fix lands.
+as shutdown.test.py does for main.cpp.
 """
 
 import io
@@ -89,15 +88,9 @@ PATH_RE = re.compile(r'(?<=[\s"\'`])/(repo|steamcmd|tmp)(?=[/"\'`\s])')
 failed = []
 
 
-def check(label, ok, known_bug=None):
-    if ok and known_bug:
-        print(f'{label}: passes now, drop its known_bug marker')
-    elif ok:
-        print(f'{label}: ok')
-    elif known_bug:
-        print(f'{label}: known bug, {known_bug}')
-    else:
-        print(f'{label}: FAILED')
+def check(label, ok):
+    print(f'{label}: ' + ('ok' if ok else 'FAILED'))
+    if not ok:
         failed.append(label)
 
 
@@ -458,13 +451,37 @@ def spawn_failure(r):
 
 # --- Add-ons
 
+LINKER = Path(__file__).parents[1] / 'srcds' / 'linkLatest.sh'
+SM3 = 'sourcemod-1.12.0-git3-linux.tar.gz'
+
+
+def active(r, what='sm'):
+    """The version /repo/mm or /repo/sm points at, or None when it is not a symlink."""
+    link = r.repo / what
+    return os.readlink(link) if link.is_symlink() else None
+
+
+def install(r, sm, plugins=1, **env):
+    """Serves `sm` with `plugins` plugins and runs the watchdog until it is active."""
+    if not (r.root / 'mirror' / sm).exists():
+        tarball(r.root / 'mirror' / sm, 'sourcemod', [f'plugins/p{i}.smx' for i in range(plugins)])
+    wd = r.start(SM_VERSION='1.12', SM_LATEST=sm, **env)
+    wd.wait_for(lambda: active(r) == f'.addons/{sm[:-7]}')
+    wd.settle()
+    wd.stop()
+    return wd
+
+
 def addons(r):
     wd = r.start(MM_VERSION='1.12', SM_VERSION='1.12')
     wd.wait_for(lambda: (r.repo / 'mm' / 'version').exists() and (r.repo / 'sm' / 'version').exists())
     wd.stop()
     check('both add-ons install', (r.repo / 'mm' / 'addons' / 'metamod' / 'x.vdf').exists()
           and (r.repo / 'sm' / 'addons' / 'sourcemod' / 'plugins' / 'basebans.smx').exists())
+    check('add-ons are symlinks to their version', active(r, 'mm') == f'.addons/{MM1[:-7]}' and active(r) == f'.addons/{SM1[:-7]}')
+    check('the version file names the installed tarball', (r.repo / 'sm' / 'version').read_text() == SM1)
     check('the Sourcemod scripting folder is dropped', not (r.repo / 'sm' / 'addons' / 'sourcemod' / 'scripting').exists())
+    check('installation leaves no staging dir', not [p for p in (r.repo / '.addons').iterdir() if p.name.endswith('.staging')])
 
 
 def addon_mirror_failure(r):
@@ -485,6 +502,7 @@ def addon_overlap(r):
 
 
 def seed_sourcemod(r, plugins):
+    """Add-ons as installed before versions were kept apart: a real directory."""
     sm = r.repo / 'sm'
     (sm / 'addons' / 'sourcemod' / 'plugins').mkdir(parents=True)
     for i in range(plugins):
@@ -502,12 +520,49 @@ def addon_corrupt(r):
     wd.stop()
     check('a corrupt add-on download keeps the installed one',
           (sm / 'version').read_text() == SM1 and len(os.listdir(sm / 'addons' / 'sourcemod' / 'plugins')) == 2)
+    check('a failed install leaves no staging dir', not [p for p in (r.repo / '.addons').iterdir() if p.name.endswith('.staging')])
+
+
+def addon_invalid(r):
+    install(r, SM1)
+    tarball(r.root / 'mirror' / SM2, 'notsourcemod', ['x.smx'])
+    wd = r.start(SM_VERSION='1.12', SM_LATEST=SM2, MM_VERSION='1.12', MM_LATEST=SM1)
+    wd.wait_for(lambda: wd.log().count('Failed to Update / Download') >= 2)
+    wd.settle()
+    wd.stop()
+    check('a tarball without addons/sourcemod is not activated', active(r) == f'.addons/{SM1[:-7]}'
+          and not (r.repo / '.addons' / SM2[:-7]).exists())
+    check('a Metamod tarball named like Sourcemod is refused', 'Refusing suspicious addon filename' in wd.log()
+          and active(r, 'mm') is None)
+
+
+def addon_migration(r):
+    seed_sourcemod(r, 2)
+    install(r, SM2, plugins=3)
+    legacy = [p for p in (r.repo / '.addons').iterdir() if p.name.startswith('sourcemod-legacy-')]
+    check('an add-on from the old layout is replaced by a symlink', active(r) == f'.addons/{SM2[:-7]}'
+          and len(os.listdir(r.repo / 'sm' / 'addons' / 'sourcemod' / 'plugins')) == 3)
+    check('the old layout is kept as the previous version', len(legacy) == 1
+          and len(os.listdir(legacy[0] / 'addons' / 'sourcemod' / 'plugins')) == 2)
+
+
+def addon_retention(r):
+    for sm in (SM1, SM2, SM3):
+        install(r, sm)
+    kept = sorted(p.name for p in (r.repo / '.addons').iterdir())
+    check('only the active and the previous add-on version are kept', kept == [SM2[:-7], SM3[:-7]])
+
+    wd = install(r, SM2)
+    check('a kept version is activated again without a download', active(r) == f'.addons/{SM2[:-7]}'
+          and f'GET {SM2}' not in wd.log())
 
 
 def addon_swap(r):
     plugins = 2000
-    sm = seed_sourcemod(r, plugins)
-    tarball(r.root / 'mirror' / SM2, 'sourcemod', [f'plugins/p{i}.smx' for i in range(plugins)])
+    for sm in (SM1, SM2):
+        tarball(r.root / 'mirror' / sm, 'sourcemod', [f'plugins/p{i}.smx' for i in range(plugins)])
+    install(r, SM1)
+    sm = r.repo / 'sm'
     low, missing = [plugins], [False]
 
     def reader():
@@ -526,8 +581,45 @@ def addon_swap(r):
     wd = r.start(SM_VERSION='1.12', SM_LATEST=SM2)
     t.join()
     wd.stop()
-    check('servers never see a partial add-on during an update', low[0] == plugins and not missing[0],
-          known_bug=f'saw {low[0]} of {plugins} plugins')
+    check('servers never see a partial add-on during an update', low[0] == plugins and not missing[0])
+
+
+def addon_linker(r):
+    """The server's linker reaches add-ons through the symlink, before and after a swap."""
+    install(r, SM1)
+    srv = r.root / 'srv'
+    (srv / 'csgo').mkdir(parents=True)
+    env = {'PATH': os.environ['PATH'], 'HOME': str(r.root / 'home'), 'APP_NAME': 'csgo', 'REPO': str(r.repo), 'SRV': str(srv)}
+    subprocess.run(['bash', '-c', 'source "$1"; loadCleanAddons', '_', LINKER], env=env, check=True, capture_output=True)
+    plugin = srv / 'csgo' / 'addons' / 'sourcemod' / 'plugins' / 'basebans.smx'
+    check('the server linker links add-ons through the symlink', plugin.is_symlink() and plugin.exists())
+
+    tarball(r.root / 'mirror' / SM2, 'sourcemod', ['plugins/basebans.smx'])
+    install(r, SM2)
+    check("a running server's add-on links still resolve after an update", plugin.exists())
+
+
+def addon_leftovers(r):
+    (r.repo / '.addons' / f'{SM2[:-7]}.staging').mkdir(parents=True)
+    (r.repo / '.sm.swap').symlink_to('.addons/gone')
+    wd = r.start()
+    wd.wait_for(lambda: 'Checking csgo' in wd.log())
+    wd.stop()
+    check('a crashed add-on install is cleaned up at startup', not (r.repo / '.addons' / f'{SM2[:-7]}.staging').exists()
+          and not (r.repo / '.sm.swap').is_symlink())
+
+
+def addon_unwritable_repo(r):
+    if os.geteuid() == 0:
+        return print('unwritable repository root: skipped, running as root')
+    r.csgo.mkdir()
+    r.repo.chmod(0o555)
+    wd = r.start(SM_VERSION='1.12')
+    wd.wait_for(lambda: 'Failed to Update / Download Sourcemod' in wd.log())
+    alive = wd.proc.poll() is None
+    wd.stop()
+    r.repo.chmod(0o755)
+    check('an unwritable repository root only fails add-on installs', alive)
 
 
 # --- Configuration
@@ -564,7 +656,10 @@ for label, case in (
     ('visible while copying', visible_while_copying), ('interrupted', interrupted),
     ('existing version', existing_version), ('stall', stall), ('spawn failure', spawn_failure),
     ('add-ons', addons), ('add-on mirror failure', addon_mirror_failure), ('add-on overlap', addon_overlap),
-    ('corrupt add-on', addon_corrupt), ('add-on swap', addon_swap), ('configuration', configuration),
+    ('corrupt add-on', addon_corrupt), ('invalid add-on', addon_invalid), ('add-on migration', addon_migration),
+    ('add-on retention', addon_retention), ('add-on swap', addon_swap), ('add-on linker', addon_linker),
+    ('add-on leftovers', addon_leftovers), ('unwritable repository root', addon_unwritable_repo),
+    ('configuration', configuration),
 ):
     run(label, case)
 

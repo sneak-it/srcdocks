@@ -1,5 +1,5 @@
 // Filenames come from the AlliedModders mirrors as plain HTTP content, so they are
-// untrusted: reject anything that could reach a shell or escape /tmp.
+// untrusted: reject anything that could reach a shell or escape the add-on directory.
 const isAddonTarball = (name) => /^[\w.+-]+\.tar\.gz$/.test(name);
 
 module.exports = {isAddonTarball};
