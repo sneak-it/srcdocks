@@ -13,8 +13,8 @@ FROM debian:trixie-slim
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-ENV SM_VERSION=1.11
-ENV MM_VERSION=1.11
+ENV SM_VERSION=1.12
+ENV MM_VERSION=1.12
 ENV STEAMCMD_LOGIN=anonymous
 ENV APPS="cs2cl:730"
 ENV KEEPCOUNT=3

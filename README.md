@@ -87,7 +87,7 @@ Overlays are basically a combination and more powerful alternative to the two pr
 Another example would be having recorded demos actually save to the host folder instead of vanishing on server restart.
 
 
-**⚠️ All of these are applied to the *base mod folder*, not the base server folder. So for CS:GO the files land in `/server/csgo`**
+**⚠️ All of these are applied to the *base mod folder*, not the base server folder. So for CS:GO the files land in `/srcds/srv/csgo`**
 
 ##### Example for a Layer:
 
